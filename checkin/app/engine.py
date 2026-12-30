@@ -14,10 +14,11 @@ import pandas as pd
 STRATEGIES = {
     "funding_ratio": "Funding ratio",
     "constant_mix": "Constant mix",
-    "bucket": "Bucket / liquidity floor",
+    "bucket": "Cash buffer",
 }
 FREQ = {"monthly": 1, "quarterly": 3, "annually": 12}
-N_SIMS = 4000
+N_SIMS = 20_000    # fresh look from today
+N_LOCKED = 100_000  # the projection locked at the first check-in
 SEED = 20260430
 
 
@@ -25,19 +26,16 @@ SEED = 20260430
 class Plan:
     """Rates and fractions are decimals. Defaults are the simulator's."""
     start: str = "2026-04"
-    balance: float = 497500
+    balance: float = 497500           # at the start month
     term_months: int = 300
     current_rate: float = 0.02
     reset: str = "2027-07"
     reset_rate: float = 0.04
-    windfall: float = 500000
-    initial_payoff: float = 0
-    init_inv_frac: float = 0.70
     savings_rate: float = 0.03
     savings_tax: float = 0.0
     inv_mean: float = 0.06
     inv_vol: float = 0.15
-    strategy: str = "funding_ratio"
+    strategy: str = "bucket"
     funding_target: float = 1.30
     funding_band: float = 0.20
     mix_target: float = 0.67
@@ -46,14 +44,7 @@ class Plan:
     contrib_target: str = "investments"
     contrib_freq: str = "monthly"
     income_toward_payment: float = 0
-
-    @property
-    def pot0(self):
-        return self.windfall - self.initial_payoff
-
-    @property
-    def debt0(self):
-        return self.balance - self.initial_payoff
+    tolerance: float = 0.05           # how far a locked path may be from the real pot
 
     @property
     def net_savings_rate(self):
@@ -139,20 +130,20 @@ class Sim:
 
 
 def simulate(plan, strategy, sav0, inv0, pay, bal_end, *, first_month=0, signal0=0.0,
-             skip_first_contrib=False, n=N_SIMS, seed=SEED, normals=None, lookahead=False):
+             skip_first_contrib=False, n=N_SIMS, seed=SEED, normals=None, lookahead=False,
+             out=None):
     months = len(pay)
     pay = np.maximum(pay - plan.income_toward_payment, 0)
     sav_r = plan.net_savings_rate / 12
     pv = pv_obligations(pay, sav_r)
-    if normals is None:
-        normals = np.random.default_rng(seed).standard_normal((months, n))
-    n = normals.shape[1]
-    rets = np.exp((plan.inv_mean - 0.5 * plan.inv_vol ** 2) / 12
-                  + plan.inv_vol / np.sqrt(12) * normals) - 1
+    rng = np.random.default_rng(seed)
+    if normals is not None:
+        n = normals.shape[1]
+    drift, vol = (plan.inv_mean - 0.5 * plan.inv_vol ** 2) / 12, plan.inv_vol / np.sqrt(12)
 
     sav, inv = np.full(n, float(sav0)), np.full(n, float(inv0))
     failed, signal = np.zeros(n, bool), np.full(n, float(signal0))
-    pots = np.zeros((months, n))
+    pots = np.zeros((months, n)) if out is None else out
     for m in range(months):
         if plan.contributes(first_month + m) and not (m == 0 and skip_first_contrib):
             add = np.where(failed, 0, plan.contrib_amount)
@@ -164,7 +155,8 @@ def simulate(plan, strategy, sav0, inv0, pay, bal_end, *, first_month=0, signal0
             pot = sav + inv
             inv = np.where(pot > 1, plan.mix_target * pot, inv)
             sav = pot - inv
-        r = rets[m]
+        # Drawn month by month so 100,000 paths fit in a NAS's memory
+        r = np.exp(drift + vol * (rng.standard_normal(n) if normals is None else normals[m])) - 1
         frac = inv_fraction(strategy, sav, inv, pay[m], r if lookahead else signal, pv[m], plan)
         from_sav, from_inv, gap = withdraw(sav, inv, pay[m], frac)
         failed |= gap >= 0.01
@@ -289,28 +281,69 @@ def summarise(plan, state, sim):
     }
 
 
-def original_plan(baseline, n=N_SIMS):
-    pay, bal = build_schedule(baseline.debt0, baseline.term_months, baseline.start, baseline)
-    return simulate(baseline, baseline.strategy, baseline.pot0 * (1 - baseline.init_inv_frac),
-                    baseline.pot0 * baseline.init_inv_frac, pay, bal, n=n)
+# ── Locked projection: which paths are still alive ───────────────────────────
+
+def tolerance_at(plan, months):
+    """The allowance widens with the square root of time, as the paths themselves do, up to three times
+    the starting value. A fixed one would kill almost every path within two years."""
+    return plan.tolerance * min(np.sqrt(months), 3)
 
 
-def position(baseline, sim, state, band=0.05):
-    """Compare today's pot with every original path at the same point."""
-    m = month_diff(baseline.start, state.month)
-    if m <= 0:
-        return None
-    pots = sim.pots[m - 1]
-    near = np.abs(pots - state.pot) <= band * state.pot
-    pct = float((pots < state.pot).mean())
-    label = ("Well behind plan" if pct < .10 else "Behind plan" if pct < .25 else
-             "On track" if pct <= .75 else "Ahead of plan" if pct <= .90 else "Well ahead of plan")
-    return {
-        "percentile": pct, "label": label, "median": float(np.median(pots)),
-        "in_play": int(near.sum()), "total": len(pots),
-        "in_play_lasts": float(1 - sim.failed[near].mean()) if near.any() else None,
-        "all_lasts": float(1 - sim.failed.mean()),
-    }
+def comparable_pot(state, locked_mortgage):
+    """The pot as it would be without any extra (or missed) mortgage payments since the lock, so that
+    paying a lump sum off the mortgage does not look like an investment loss."""
+    return state.pot + locked_mortgage - state.mortgage
+
+
+def track_paths(plan, lock_month, pots, bal_end, states):
+    """Compare every locked path with each check-in in turn. A path that is ever too far away is dead for good.
+
+    pots[k] is the end of month k after the lock, which is what the check-in in month k + 1 sees."""
+    alive, history = np.ones(pots.shape[1], bool), []
+    for s in states:
+        k = month_diff(lock_month, s.month)
+        if not 1 <= k <= len(pots):
+            continue
+        actual, row = comparable_pot(s, bal_end[k - 1]), np.asarray(pots[k - 1])
+        tol = tolerance_at(plan, k)
+        alive &= np.abs(row - actual) <= tol * max(actual, 0)
+        history.append({"month": s.month, "actual": float(actual), "tolerance": float(tol), "alive": int(alive.sum()),
+                        "percentile": float((row < actual).mean()), "median": float(np.median(row))})
+    return alive, history
+
+
+def switch_needs(plan, state, to):
+    """What moving to another rule takes, starting with this month."""
+    now, new = recommend(plan, state), recommend(plan, state, to)
+    pounds = lambda v: f"£{abs(v):,.0f}"
+    out = [f"This month's payment would come {pounds(new['from_investments'])} from investments and "
+           f"{pounds(new['from_savings'])} from savings, instead of {pounds(now['from_investments'])} and "
+           f"{pounds(now['from_savings'])}."]
+    if to == "constant_mix":
+        move = new["move_to_investments"]
+        if move:
+            out.append(f"Move {pounds(move)} {'from savings into investments' if move > 0 else 'out of investments into savings'} "
+                       f"now, to hold {plan.mix_target:.0%} in investments.")
+        out.append("Rebalance every month after that, buying after falls and selling after rises.")
+        if move > 0:
+            out.append("Buying inside an ISA uses your yearly allowance. Anything over it goes in a taxable account.")
+    elif to == "bucket":
+        floor = plan.bucket_months * new["due"]
+        gap = floor - state.savings
+        out.append(f"Keep {pounds(floor)} in savings ({plan.bucket_months:.0f} payments). "
+                   + (f"You are {pounds(gap)} short, so sell that much first." if gap > 0
+                      else f"You have {pounds(state.savings)}, so there is nothing to move."))
+        out.append("Each month, check whether investments rose or fell before choosing where to draw from.")
+    else:
+        if new["funding_ratio"]:
+            pot = state.pot / new["funding_ratio"] * plan.funding_target
+            out.append(f"No money to move. Its target is a pot of {pounds(pot)}, and you are {pounds(pot - state.pot)} "
+                       f"{'below' if pot > state.pot else 'above'} that.")
+        out.append(f"Below {plan.funding_target - plan.funding_band:.2f}x cover it spends nearly all savings first, "
+                   "so your cash cushion shrinks and you end up more exposed to the market.")
+    if new["move_to_investments"] < 0 or new["from_investments"] > now["from_investments"]:
+        out.append("Selling outside an ISA or pension may mean capital gains tax.")
+    return out
 
 
 def lump_sum(plan, state, amount, source):

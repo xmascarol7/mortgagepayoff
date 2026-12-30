@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 
 from .engine import Plan
@@ -18,15 +18,31 @@ def _db():
     return con
 
 
-def load_plan(name="current"):
+def load_plan():
     with closing(_db()) as con:
-        row = con.execute("SELECT data FROM plan WHERE name=?", (name,)).fetchone()
-    return Plan(**json.loads(row[0])) if row else None
+        row = con.execute("SELECT data FROM plan WHERE name='current'").fetchone()
+    if not row:
+        return None
+    known = {f.name for f in fields(Plan)}  # ignore settings that older versions had
+    return Plan(**{k: v for k, v in json.loads(row[0]).items() if k in known})
 
 
-def save_plan(plan, name="current"):
+def save_plan(plan):
     with closing(_db()) as con, con:
-        con.execute("INSERT OR REPLACE INTO plan VALUES (?,?)", (name, json.dumps(asdict(plan))))
+        con.execute("INSERT OR REPLACE INTO plan VALUES ('current',?)", (json.dumps(asdict(plan)),))
+
+
+def load_lock():
+    with closing(_db()) as con:
+        row = con.execute("SELECT data FROM plan WHERE name='lock'").fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_lock(lock):
+    with closing(_db()) as con, con:
+        con.execute("DELETE FROM plan WHERE name='lock'")
+        if lock:
+            con.execute("INSERT INTO plan VALUES ('lock',?)", (json.dumps(lock),))
 
 
 def checkins():

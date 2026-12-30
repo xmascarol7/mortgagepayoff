@@ -21,7 +21,7 @@ def test_matches_the_simulator_path_for_path():
     out = subprocess.run(["node", HERE / "parity.js", SIMULATOR], text=True, capture_output=True, check=True,
                          input=json.dumps({"n": n, "normals": z.ravel().tolist()})).stdout
     js = json.loads(out)
-    pay, bal = e.build_schedule(PLAN.debt0, 300, PLAN.start, PLAN)
+    pay, bal = e.build_schedule(PLAN.balance, 300, PLAN.start, PLAN)
     for s in e.STRATEGIES:
         sim = e.simulate(PLAN, s, 150000, 350000, pay, bal, normals=z.T, lookahead=True)
         srt = np.sort(sim.pots, axis=1)
@@ -61,12 +61,46 @@ def test_bucket_uses_last_months_return():
     assert thin["from_investments"] == pytest.approx(0.95 * thin["due"])
 
 
-def test_position_is_ranked_against_original_paths():
-    sim = e.original_plan(PLAN)
-    med = float(np.median(sim.pots[5]))
-    assert e.position(PLAN, sim, st(0, med))["label"] == "On track"
-    assert e.position(PLAN, sim, st(0, med * 0.7))["label"] == "Well behind plan"
-    assert e.position(PLAN, sim, e.State("2026-04", 150000, 350000, 497500)) is None
+def test_a_big_rise_kills_every_path_that_fell():
+    """Investments up 10% in month one."""
+    s0 = e.State("2026-04", 150000, 350000, 497500)
+    pay, bal = e.forward_schedule(PLAN, s0)
+    sim = e.outlook(PLAN, s0, "bucket", n=20000)
+    r = e.recommend(PLAN, s0, "bucket")
+    now = e.State("2026-05", (150000 - r["from_savings"]) * 1.0025, (350000 - r["from_investments"]) * 1.10, bal[0])
+    alive, hist = e.track_paths(PLAN, "2026-04", sim.pots, bal, [s0, now])
+    assert 0 < alive.sum() < 20000 and hist[0]["alive"] == alive.sum()
+    assert sim.pots[0][alive].min() > s0.pot
+
+
+def test_dead_paths_stay_dead():
+    pots = np.array([[100.0, 120, 100], [100, 100, 160]])
+    states = [e.State("2026-05", 100, 0, 50), e.State("2026-06", 100, 0, 40)]
+    alive, hist = e.track_paths(PLAN, "2026-04", pots, np.array([50.0, 40]), states)
+    assert alive.tolist() == [True, False, False]
+    assert [h["alive"] for h in hist] == [2, 1]
+
+
+def test_lump_sum_does_not_kill_paths():
+    pots = np.array([[100.0, 80]])
+    alive, _ = e.track_paths(PLAN, "2026-04", pots, np.array([50.0]), [e.State("2026-05", 80, 0, 30)])
+    assert alive.tolist() == [True, False]
+
+
+def test_streamed_draws_equal_a_full_matrix():
+    s = st()
+    pay, bal = e.forward_schedule(PLAN, s)
+    z = np.random.default_rng(e.SEED).standard_normal((len(pay), 50))
+    a = e.simulate(PLAN, "bucket", 1e5, 4e5, pay, bal, n=50)
+    np.testing.assert_array_equal(a.pots, e.simulate(PLAN, "bucket", 1e5, 4e5, pay, bal, normals=z).pots)
+
+
+@pytest.mark.parametrize("to", e.STRATEGIES)
+def test_switch_needs(to):
+    text = " ".join(e.switch_needs(replace(PLAN, strategy="funding_ratio"), st(sav=5000), to))
+    assert "from savings" in text
+    if to == "bucket":
+        assert "short, so sell" in text
 
 
 def test_income_reduces_draw_and_lump_sum_is_capped():

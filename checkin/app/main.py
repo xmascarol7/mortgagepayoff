@@ -10,13 +10,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import numpy as np
+import pandas as pd
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 from markupsafe import Markup
 
-from . import charts, engine as e, providers, store
+from . import charts, engine as e, lock, providers, store
 
 HERE = Path(__file__).parent
 app = FastAPI(title="Mortgage plan check-in", docs_url=None, redoc_url=None, openapi_url=None)
@@ -36,8 +39,12 @@ templates.env.filters.update(gbp=gbp, pct=lambda v: f"{v:.0%}", nice=nice_month)
 templates.env.globals.update(STRATEGIES=e.STRATEGIES, ACCOUNTS=providers.ACCOUNTS)
 
 
+def now():
+    return datetime.now(ZoneInfo(os.getenv("TZ") or "Europe/London"))
+
+
 def this_month():
-    return datetime.now(ZoneInfo(os.getenv("TZ") or "Europe/London")).strftime("%Y-%m")
+    return now().strftime("%Y-%m")
 
 
 @app.middleware("http")
@@ -109,8 +116,8 @@ def carried_forward(c):
 def expected_mortgage(plan, prev, month):
     if prev is None:
         gap = e.month_diff(plan.start, month)
-        _, bal = e.build_schedule(plan.debt0, plan.term_months, plan.start, plan)
-        return plan.debt0 if gap <= 0 else float(bal[min(gap, plan.term_months) - 1])
+        _, bal = e.build_schedule(plan.balance, plan.term_months, plan.start, plan)
+        return plan.balance if gap <= 0 else float(bal[min(gap, plan.term_months) - 1])
     pay, bal = e.forward_schedule(plan, state_of(prev))
     gap = max(e.month_diff(prev["month"], month), 1)
     return max(float(bal[min(gap, len(bal)) - 1]) - prev["done"].get("overpaid", 0), 0)
@@ -118,29 +125,57 @@ def expected_mortgage(plan, prev, month):
 
 # ── Analysis, cached because a NAS is slow ───────────────────────────────────
 
-@lru_cache(8)
-def original(baseline):
-    return e.original_plan(baseline)
-
-
 @lru_cache(64)
 def forward(plan, state, strategy):
-    sim = e.outlook(plan, state, strategy)
-    return e.summarise(plan, state, sim), e.percentiles(sim, state.month)
+    return e.summarise(plan, state, e.outlook(plan, state, strategy))
+
+
+@lru_cache(12)
+def locked_view(lock_id, lock_month, plan, strategy, states):
+    """Everything the page says about the locked paths, for one rule and one set of check-ins."""
+    pots, failed, bal = lock.paths(lock_id, strategy)
+    alive, history = e.track_paths(plan, lock_month, pots, bal, states)
+    fix = e.month_diff(lock_month, plan.reset)
+    clear = np.asarray(pots[fix - 1]) >= bal[fix - 1] if 1 <= fix <= len(bal) else None
+    # Paths are in random order, so the first few of each kind are a fair sample. More lines than this
+    # turn into a solid block that hides the dead ones.
+    shown_dead, shown_alive = np.flatnonzero(~alive)[:150], np.flatnonzero(alive)[:120]
+    start = np.full((1, 1), states[0].pot) if states[0].month == lock_month else None
+    pick = np.concatenate([shown_dead, shown_alive])
+    n_alive = int(alive.sum())
+    lines, bands = np.empty((len(bal), len(pick)), np.float32), np.full((len(bal), 3), np.nan)
+    for m in range(len(bal)):
+        row = np.asarray(pots[m])
+        lines[m] = row[pick]
+        if n_alive:
+            bands[m] = np.percentile(row[alive], [10, 50, 90])
+    first = float(start[0, 0]) if start is not None else float(lines[0].mean())
+    lines = np.vstack([np.full((1, len(pick)), first, np.float32), lines])
+    table = (
+        pd.DataFrame(bands, columns=["p10", "p50", "p90"])
+        .assign(mortgage=bal, month=pd.period_range(lock_month, periods=len(bal), freq="M"))
+        .iloc[11::12]
+        .assign(month=lambda d: d.month.dt.strftime("%b %Y"))
+    )
+    return {
+        "alive": n_alive, "total": len(alive), "history": history,
+        "lasts": float(1 - failed[alive].mean()) if n_alive else None, "lasts_all": float(1 - failed.mean()),
+        "clears": float(clear[alive].mean()) if clear is not None and n_alive else None,
+        "table": table.to_dict("records") if n_alive else [],
+        "dead_lines": lines[:, :len(shown_dead)], "alive_lines": lines[:, len(shown_dead):],
+        "middle": np.r_[first, bands[:, 1]] if n_alive else None,
+    }
 
 
 @lru_cache(32)
-def original_chart(baseline, points, narrow):
-    n = max(e.month_diff(baseline.start, points[-1][0]) + 12, 36)
-    pct = e.percentiles(original(baseline), baseline.start)
-    # A check-in is taken before that month's payment, so it lines up with the previous month's end.
-    pct = pct.assign(month=lambda d: d.month + charts.pd.DateOffset(months=1)).head(n)
-    return Markup(charts.fan(pct, charts.actuals(points), narrow))
-
-
-@lru_cache(32)
-def forward_chart(plan, state, narrow):
-    return Markup(charts.fan(forward(plan, state, plan.strategy)[1], narrow=narrow))
+def locked_chart(lock_id, lock_month, start_mortgage, plan, strategy, states, months, narrow):
+    v = locked_view(lock_id, lock_month, plan, strategy, states)
+    bal = np.r_[start_mortgage, lock.paths(lock_id, strategy)[2]]
+    points = pd.DataFrame([(lock_month, states[0].pot)] + [(h["month"], h["actual"]) for h in v["history"]],
+                          columns=["month", "pot"]).assign(month=lambda d: pd.to_datetime(d.month))
+    end = min(months, len(bal))
+    return Markup(charts.paths(lock_month, v["dead_lines"][:end], v["alive_lines"][:end],
+                               None if v["middle"] is None else v["middle"][:end], bal[:end], points, narrow))
 
 
 # ── Pages ────────────────────────────────────────────────────────────────────
@@ -151,40 +186,46 @@ def healthz():
 
 
 @app.get("/")
-def dashboard(request: Request, lump: str = "", source: str = "savings"):
+def dashboard(request: Request, lump: str = "", source: str = "savings", show: str = "", span: str = "near"):
     plan = store.load_plan()
     if plan is None:
         return RedirectResponse("/plan", 303)
     log = store.checkins()
     if not log:
         return RedirectResponse("/checkin", 303)
-    baseline = store.load_plan("baseline") or plan
+    show = show if show in e.STRATEGIES else plan.strategy
     c, state = log[-1], state_of(log[-1])
     if state.pot <= 0:
         raise ValueError("The latest check-in has no money in it. Correct it at /checkin.")
     rec = e.recommend(plan, state)
-    points = tuple((x["month"], sum(totals(x))) for x in log if e.month_diff(baseline.start, x["month"]) >= 0)
-    options = [{"key": s, "rec": e.recommend(plan, state, s), **forward(plan, state, s)[0]} for s in e.STRATEGIES]
+    held = store.load_lock()
+    if held is None:
+        lock.create(plan, state, now())
+        held = store.load_lock()
+    states = tuple(state_of(x) for x in log if x["month"] >= held["month"])
+    # Matching ignores the rule being followed, so the cache is shared between rules
+    args = (held["id"], held["month"], replace(plan, strategy="bucket"), show, states)
+    locked = locked_view(*args)
+    months = 10_000 if span == "full" else max(e.month_diff(held["month"], state.month) + 13, 37)
+    options = [{"key": s, "rec": e.recommend(plan, state, s), **forward(plan, state, s)} for s in e.STRATEGIES]
 
     what_if = None
     amount = number({"lump": lump}, "lump", "Lump sum")
     if amount > 0 and source in ("savings", "investments"):
         amount, after = e.lump_sum(plan, state, amount, source)
         if amount > 0 and after.pot > 0:
-            what_if = {"amount": amount, "source": source, "before": forward(plan, state, plan.strategy)[0],
-                       "after": forward(plan, after, plan.strategy)[0],
+            what_if = {"amount": amount, "source": source, "before": forward(plan, state, plan.strategy),
+                       "after": forward(plan, after, plan.strategy),
                        "pay_before": e.payment_for(state.mortgage, plan.reset_rate, len(e.forward_schedule(plan, state)[0])),
                        "pay_after": e.payment_for(after.mortgage, plan.reset_rate, len(e.forward_schedule(plan, state)[0]))}
 
     to_fix = e.month_diff(state.month, plan.reset)
-    pct = forward(plan, state, plan.strategy)[1]
     return templates.TemplateResponse(request, "dashboard.html", {
         "plan": plan, "c": c, "state": state, "rec": rec, "options": options, "what_if": what_if,
         "lump": lump, "source": source, "to_fix": to_fix, "stale": c["month"] < this_month(),
-        "pos": e.position(baseline, original(baseline), state) if points else None,
-        "chart_plan": {n: original_chart(baseline, points, n) for n in (False, True)} if points else None,
-        "chart_next": {n: forward_chart(plan, state, n) for n in (False, True)},
-        "table": pct.iloc[11::12].assign(year=lambda d: d.month.dt.strftime("%b %Y")).to_dict("records"),
+        "held": held, "locked": locked, "show": show, "span": span, "last": locked["history"][-1] if locked["history"] else None,
+        "chart": {n: locked_chart(held["id"], held["month"], states[0].mortgage, *args[2:], months, n) for n in (False, True)},
+        "needs": e.switch_needs(plan, state, show) if show != plan.strategy else None,
         "log": [{**x, "sav": totals(x)[0], "inv": totals(x)[1]} for x in reversed(log)],
     })
 
@@ -260,15 +301,43 @@ async def save_checkin(request: Request):
     c["rec"] = r
     c["done"] = {"recorded": False, "from_savings": r["from_savings"], "from_investments": r["from_investments"],
                  "move_to_investments": r["move_to_investments"], "overpaid": 0, "overpaid_from": "savings"}
-    if store.load_plan("baseline") is None:
-        store.save_plan(plan, "baseline")
     store.save_checkin(c.pop("month"), c)
+    await run_in_threadpool(refresh_lock)
+    return RedirectResponse("/", 303)
+
+
+def refresh_lock(force=False):
+    """Lock at the first check-in. Until there is a second one, corrections lock again; after that
+    only an explicit request does, so the goalposts stay put."""
+    log, held = store.checkins(), store.load_lock()
+    if not log:
+        lock.remove()
+    elif force or held is None or len(log) == 1 or held["month"] < log[0]["month"]:
+        c = log[-1] if force else log[0]
+        lock.create(store.load_plan(), state_of(c), now())
+
+
+@app.post("/approach")
+async def approach(request: Request):
+    f, plan = await request.form(), store.load_plan()
+    if plan is None or f.get("strategy") not in e.STRATEGIES:
+        raise ValueError("Choose an approach.")
+    plan = replace(plan, strategy=f["strategy"])
+    store.save_plan(plan)
+    log = store.checkins()
+    if log and not log[-1]["done"]["recorded"]:
+        c = log[-1]
+        r = e.recommend(plan, state_of(c))
+        c["rec"] = r
+        c["done"] |= {k: r[k] for k in ("from_savings", "from_investments", "move_to_investments")}
+        store.save_checkin(c.pop("month"), c)
     return RedirectResponse("/", 303)
 
 
 @app.post("/delete")
 async def delete(request: Request):
     store.delete_checkin(month_value(await request.form(), "month", "Month"))
+    await run_in_threadpool(refresh_lock)
     return RedirectResponse("/", 303)
 
 
@@ -293,17 +362,14 @@ async def import_ajbell(file: UploadFile = File(...)):
 # (field, label, unit, help, max)
 PLAN_FORM = [
     ("Mortgage", [
-        ("balance", "Balance at the start", "£", "Before any lump sum", 1e8),
+        ("start", "Plan start", "month", "First month you pay from the pot", None),
+        ("balance", "Balance at the start", "£", "", 1e8),
         ("term_months", "Term left at the start", "months", "", 480),
         ("current_rate", "Current rate", "%", "", 20),
         ("reset", "First month on the new rate", "month", "The month after your fix ends", None),
         ("reset_rate", "Rate after that", "%", "An estimate until you have an offer", 20),
         ("income_toward_payment", "Paid from income each month", "£", "0 means the pot covers the whole payment, as in the simulator", 1e5)]),
-    ("Money", [
-        ("start", "Plan start", "month", "First month you paid from the pot", None),
-        ("windfall", "Lump sum received", "£", "", 1e8),
-        ("initial_payoff", "Paid off the mortgage at the start", "£", "", 1e8),
-        ("init_inv_frac", "Share invested at the start", "%", "The rest went to savings", 100),
+    ("Top-ups", [
         ("contrib_amount", "Regular top-up", "£", "", 1e5),
         ("contrib_target", "Top-up goes to", ["investments", "savings"], "", None),
         ("contrib_freq", "Top-up frequency", list(e.FREQ), "", None)]),
@@ -312,7 +378,8 @@ PLAN_FORM = [
         ("savings_tax", "Tax on savings interest", "%", "The simulator assumed 0", 60),
         ("inv_mean", "Expected investment return", "%", "", 30),
         ("inv_vol", "Investment volatility", "%", "", 60)]),
-    ("Rule settings", [
+    ("Approach settings", [
+        ("tolerance", "Path tolerance in month one", "%", "A locked path further than this from your real pot is dead. It widens over time, up to three times this", 25),
         ("funding_target", "Funding ratio: target", "x", "", 3),
         ("funding_band", "Funding ratio: band", "x", "", 1),
         ("mix_target", "Constant mix: share invested", "%", "", 95),
@@ -330,7 +397,7 @@ def plan_form(request: Request):
     values = {k: f"{v:g}" if isinstance(v, float) and abs(v) < 1e5 else (int(v) if isinstance(v, float) and v == int(v) else v)
               for k, v in values.items()}
     return templates.TemplateResponse(request, "plan.html", {
-        "form": PLAN_FORM, "v": values, "first": plan is None, "started": store.load_plan("baseline") is not None})
+        "form": PLAN_FORM, "v": values, "first": plan is None, "held": store.load_lock()})
 
 
 @app.post("/plan")
@@ -346,25 +413,23 @@ async def save_plan(request: Request):
                     raise ValueError(f"Choose a value for {label}.")
                 kw[name] = f[name]
             else:
-                low = {"term_months": 1, "funding_band": 0.01}.get(name, 0)
+                low = {"term_months": 1, "funding_band": 0.01, "tolerance": 0.5, "balance": 1}.get(name, 0)
                 v = number(f, name, label, default=None, lo=low, hi=hi)
                 if v is None:
                     raise ValueError(f"{label} is empty.")
                 kw[name] = v / 100 if name in PERCENT else v
     kw["term_months"] = int(kw["term_months"])
     if f.get("strategy") not in e.STRATEGIES:
-        raise ValueError("Choose a rule to follow.")
+        raise ValueError("Choose an approach.")
     plan = e.Plan(**kw, strategy=f["strategy"])
-    if plan.pot0 <= 0 or plan.debt0 <= 0:
-        raise ValueError("The lump sum and the mortgage must both be larger than the amount paid off at the start.")
     first = store.checkins()
     if first and first[0]["month"] < plan.start:
         raise ValueError("The plan cannot start after your first check-in.")
     if first and e.month_diff(plan.start, first[-1]["month"]) >= plan.term_months:
         raise ValueError("That term ends before your latest check-in.")
     store.save_plan(plan)
-    if f.get("restate"):
-        store.save_plan(plan, "baseline")
+    if first:
+        await run_in_threadpool(refresh_lock, bool(f.get("relock")))
     return RedirectResponse("/", 303)
 
 

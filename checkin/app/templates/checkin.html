@@ -25,7 +25,7 @@
       <label>Investment return, %<input name="inv_return" value="{{ '%.2f'|format(old.inv_return * 100) if old and old.manual_return else '' }}"><small>{{ 'Blank works it out from last time' if prev else 'First check-in: enter last month\'s if you know it' }}</small></label>
     </div></fieldset>
     <label>Note<input name="note" maxlength="500" value="{{ old.note if old else '' }}"></label>
-    <p class="save"><button>Save and see what to do</button></p>
+    <p class="save"><button>Save and see what to do</button></p>{% if not prev %}<p class="muted">This check-in locks in 100,000 paths for each approach. That can take a minute on a NAS.</p>{% endif %}
   </form>
   {% if old %}<form method="post" action="/delete"><input type="hidden" name="month" value="{{ month }}"><details><summary>Delete this check-in</summary><p>This removes {{ month|nice }} for good.</p><button class="danger">Delete {{ month|nice }}</button></details></form>{% endif %}
 </section>

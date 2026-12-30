@@ -10,6 +10,8 @@ def web(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.delenv("APP_PASSWORD", raising=False)
     monkeypatch.setattr(main, "this_month", lambda: "2026-05")
+    monkeypatch.setattr(e, "N_LOCKED", 3000)
+    monkeypatch.setattr(e, "N_SIMS", 500)
     return TestClient(main.app)
 
 
@@ -35,15 +37,35 @@ def test_full_cycle(web):
     assert c["inv_return"] == pytest.approx(-0.01)
     assert c["rec"]["from_investments"] == pytest.approx(0.05 * c["rec"]["due"])
     page = web.get("/?lump=20000&source=savings").text
-    assert "original paths" in page and "After paying £20,000" in page
+    assert page.count("<svg") == 2 and "paths are still alive" in page and "After paying £20,000" in page
     assert web.get("/export.csv").text.count("\n") == 3
 
 
-def test_changing_the_plan_keeps_the_original(web):
+def test_lock_moves_only_until_the_second_checkin(web):
     web.post("/plan", data=plan_data())
     web.post("/checkin", data=check("2026-04", 350000, 150000))
+    first = store.load_lock()["id"]
+    web.post("/checkin", data=check("2026-04", 360000, 150000))
+    second = store.load_lock()
+    assert second["id"] != first and second["pot"] == 510000
+    web.post("/checkin", data=check("2026-05", 361000, 149000))
     web.post("/plan", data=plan_data(inv_mean=4))
-    assert (store.load_plan().inv_mean, store.load_plan("baseline").inv_mean) == (0.04, 0.06)
+    assert store.load_lock() == second
+    web.post("/plan", data=plan_data(relock="1"))
+    assert store.load_lock()["month"] == "2026-05"
+    assert len(list((main.lock._dir("x").parent).iterdir())) == 1
+
+
+def test_compare_and_switch(web):
+    web.post("/plan", data=plan_data())
+    web.post("/checkin", data=check("2026-04", 350000, 150000))
+    page = web.get("/?show=constant_mix&span=full").text
+    assert "Changing to constant mix" in page and "What it would take" in page
+    held = store.load_lock()
+    web.post("/approach", data={"strategy": "constant_mix"})
+    c = store.checkins()[-1]
+    assert store.load_plan().strategy == "constant_mix" and c["rec"]["strategy"] == "constant_mix"
+    assert c["done"]["from_investments"] == c["rec"]["from_investments"] and store.load_lock() == held
 
 
 def test_bad_input_is_refused(web):

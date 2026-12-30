@@ -2,9 +2,9 @@
 {% block main %}
 <section class="card">
   <h1>{{ 'Set up your plan' if first else 'Plan settings' }}</h1>
-  <p>{% if first %}These are the simulator's defaults. Replace them with your real numbers before the first check-in.{% else %}Changes apply from your latest check-in onwards. The original plan you are measured against stays as it was.{% endif %}</p>
+  <p>{% if first %}These are the simulator's defaults. Replace them with your real numbers before the first check-in.{% else %}Changes apply from your latest check-in onwards. Your locked paths stay as they were once you have two check-ins.{% endif %}</p>
   <form method="post">
-    <fieldset><legend>Rule to follow</legend>
+    <fieldset><legend>Approach</legend>
     {% for k, label in STRATEGIES.items() %}<label class="radio"><input type="radio" name="strategy" value="{{ k }}" {{ 'checked' if v.strategy == k }}><span><b>{{ label }}</b>
       {{ {'funding_ratio': 'Spend savings while the pot is thin against what you owe. Spend investments once it is comfortably ahead.',
           'constant_mix': 'Keep a fixed share invested and rebalance every month.',
@@ -15,7 +15,7 @@
         {% else %}<input name="{{ name }}" value="{{ v[name] }}" required {{ 'type=month' if unit == 'month' else 'inputmode=decimal' }}>{% endif %}
         {% if help %}<small>{{ help }}</small>{% endif %}</label>{% endfor %}
     </div></fieldset>{% endfor %}
-    {% if started %}<label class="radio"><input type="checkbox" name="restate" value="1"><span><b>Also replace the original plan</b> Only to correct a mistake. Otherwise you move the goalposts.</span></label>{% endif %}
+    {% if held %}<label class="radio"><input type="checkbox" name="relock" value="1"><span><b>Lock a new projection from my latest check-in</b> This replaces the paths locked on {{ held.made }} for good.</span></label>{% endif %}
     <p class="save"><button>{{ 'Save and check in' if first else 'Save settings' }}</button></p>
   </form>
 </section>{% endblock %}

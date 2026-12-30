@@ -1,7 +1,8 @@
 # Monthly check-in
 
-Runs the plan from the simulator (`../index.html`) against real balances. Each month it shows where you are
-against the original paths, simulates forward from today, and says how much of the mortgage payment to take from
+Runs the plan from the simulator (`../index.html`) against real balances. Your first check-in locks in
+100,000 paths per approach. Each month after that it shows which paths are still alive, simulates forward from today,
+and says how much of the mortgage payment to take from
 investments and how much from savings.
 
 ## Run it on a NAS
@@ -12,6 +13,8 @@ Needs Docker with Compose on a 64-bit NAS (Intel/AMD or ARM).
 2. Copy `.env.example` to `.env`, set `APP_PASSWORD`, and add Trading 212 keys if you want balances pulled.
 3. In the folder, run `docker compose up -d --build`.
 4. Open `http://<nas-address>:8484`, enter your real numbers in Plan settings, and check in.
+
+The locked paths take about 360 MB of disk.
 
 Traffic is plain HTTP, so keep it on your home network or behind a VPN. Do not forward the port.
 
@@ -25,11 +28,18 @@ Cash inside a broker counts as savings.
 
 ## How it differs from the simulator
 
-- The bucket rule there looks at the return of the month that is about to happen. Here it uses last month's.
+- The bucket rule (called Cash buffer here) looks at the return of the month that is about to happen. The app uses last month's.
 - Tax on savings interest can be set. It defaults to 0, as in the simulator.
 - Investment charges, capital gains tax and inflation are still ignored.
 
 `tests/test_engine.py` checks the engine against the simulator's own code, path for path.
+
+## Alive and dead paths
+
+At each check-in, a path whose pot is too far from the real one is dead for good. The allowance starts at 5% and grows
+with the square root of time to 15%, because a fixed one kills nearly everything within two years. Extra mortgage
+payments are added back first, so paying a lump sum does not kill paths. Correcting your only check-in locks again;
+after a second one, only the tick box in Plan settings does.
 
 ## Back up and update
 

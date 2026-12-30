@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% macro chart(c, label) %}<div class="chart" role="img" aria-label="{{ label }}"><div class="wide">{{ c[False] }}</div><div class="narrow">{{ c[True] }}</div></div>{% endmacro %}
+{% macro figure(c, label) %}<div class="chart" role="img" aria-label="{{ label }}"><div class="wide">{{ c[False] }}</div><div class="narrow">{{ c[True] }}</div></div>{% endmacro %}
 {% block main %}
 {% if stale %}<p class="notice">Your latest check-in is {{ c.month|nice }}. <a href="/checkin">Check in for this month</a></p>{% endif %}
 
@@ -13,7 +13,7 @@
     {% if rec.move_to_investments %}<div><span class="big">{{ rec.move_to_investments|abs|gbp }}</span>
       <span>then move {{ 'from savings to investments' if rec.move_to_investments > 0 else 'from investments to savings' }}</span></div>{% endif %}
   </div>{% endif %}
-  <p class="why">{{ rec.why }} Rule: {{ STRATEGIES[plan.strategy]|lower }}.</p>
+  <p class="why">{{ rec.why }} Approach: {{ STRATEGIES[plan.strategy]|lower }}.</p>
   {% if plan.income_toward_payment %}<p class="why">The full payment is {{ rec.gross_payment|gbp }}; {{ (rec.gross_payment - rec.due)|gbp }} comes from income.</p>{% endif %}
   {% if rec.shortfall > 0.01 %}<p class="bad">The pot is {{ rec.shortfall|gbp }} short. That has to come from income.</p>{% endif %}
 </section>
@@ -46,35 +46,40 @@
   </dl>
 </section>
 
-{% if chart_plan %}
-<section class="card">
-  <h2>{{ pos.label if pos else 'The original plan' }}</h2>
-  {% if pos %}<p>Your pot is ahead of {{ pos.percentile|pct }} of the paths in the original plan. The middle path had {{ pos.median|gbp }} by now.</p>
-  <p>{{ '{:,}'.format(pos.in_play) }} of {{ '{:,}'.format(pos.total) }} original paths were within 5% of where you are, so those are the ones still in play.
-  {% if pos.in_play_lasts is not none %}The pot lasts the whole term in {{ pos.in_play_lasts|pct }} of them, against {{ pos.all_lasts|pct }} of all paths at the start.{% endif %}</p>
-  {% else %}<p>This is month one, so you are at the start of every path.</p>{% endif %}
-  {{ chart(chart_plan, "Original plan paths with your actual pot") }}
-</section>{% endif %}
-
-<section class="card">
-  <h2>From here to the end of the term</h2>
-  <p>New simulations starting from today's balances, following the {{ STRATEGIES[plan.strategy]|lower }} rule.</p>
-  {{ chart(chart_next, "Projected pot from today against the mortgage balance") }}
-  <details><summary>Show the numbers</summary><div class="scroll"><table>
+<section class="card" id="paths">
+  {% if last %}<h2>{{ '{:,}'.format(locked.alive) }} of {{ '{:,}'.format(locked.total) }} paths are still alive</h2>
+  {% else %}<h2>{{ '{:,}'.format(locked.total) }} paths locked in</h2>{% endif %}
+  <nav class="tabs" aria-label="Approach">{% for k, label in STRATEGIES.items() %}<a href="/?show={{ k }}&amp;span={{ span }}#paths" {{ 'aria-current=true' if k == show }}>{{ label }}{{ ' (yours)' if k == plan.strategy }}</a>{% endfor %}</nav>
+  <p>Locked on {{ held.made }} from a pot of {{ held.pot|gbp }}{% if show != plan.strategy %}. These are the paths under {{ STRATEGIES[show]|lower }}, which you are not following{% endif %}.
+  {% if last %}Your pot is ahead of {{ last.percentile|pct }} of them. The middle path had {{ last.median|gbp }} by now{% if (last.actual - state.pot)|abs >= 500 %}, and yours counts as {{ last.actual|gbp }} once extra mortgage payments are allowed for{% endif %}.{% else %}All of them are alive until your next check-in.{% endif %}</p>
+  {% if locked.alive == 0 %}<p class="bad">You have moved outside every locked path. Lock a new projection in <a href="/plan">Plan settings</a>.</p>
+  {% elif last %}<p>The pot lasts the whole term in {{ locked.lasts|pct }} of the live paths, against {{ locked.lasts_all|pct }} of all of them on day one.{% if locked.clears is not none and to_fix > 0 %} It can clear the mortgage when the fix ends in {{ locked.clears|pct }}.{% endif %}</p>
+  {% else %}<p>The pot lasts the whole term in {{ locked.lasts_all|pct }} of them.</p>{% endif %}
+  <nav class="tabs small" aria-label="Period"><a href="/?show={{ show }}#paths" {{ 'aria-current=true' if span != 'full' }}>Next few years</a><a href="/?show={{ show }}&amp;span=full#paths" {{ 'aria-current=true' if span == 'full' }}>Whole term</a></nav>
+  {{ figure(chart, "Locked paths, dead and alive, with your actual pot and the mortgage balance") }}
+  <p class="muted">The lines are a sample: up to 150 dead paths and 120 live ones. The counts use all of them. {% if last %}A path dies for good if its pot is more than {{ '%.0f'|format(last.tolerance * 100) }}% from yours this month.{% else %}At your next check-in, a path dies if its pot is more than {{ '%.0f'|format(plan.tolerance * 100) }}% from yours.{% endif %} That allowance starts at {{ '%.0f'|format(plan.tolerance * 100) }}% and widens to {{ '%.0f'|format(plan.tolerance * 300) }}% over nine months.</p>
+  {% if last %}<details><summary>Paths left after each check-in</summary><div class="scroll"><table>
+    <thead><tr><th>Check-in</th><th>Your pot</th><th>Middle path</th><th>Allowance</th><th>Still alive</th></tr></thead>
+    <tbody>{% for h in locked.history|reverse %}<tr><th>{{ h.month|nice }}</th><td>{{ h.actual|gbp }}</td><td>{{ h.median|gbp }}</td><td>{{ '%.0f'|format(h.tolerance * 100) }}%</td><td>{{ '{:,}'.format(h.alive) }}</td></tr>{% endfor %}</tbody>
+  </table></div></details>{% endif %}
+  {% if locked.table %}<details><summary>Where the live paths go</summary><div class="scroll"><table>
     <thead><tr><th>End of</th><th>Poor (1 in 10)</th><th>Middle</th><th>Good (1 in 10)</th><th>Mortgage</th></tr></thead>
-    <tbody>{% for r in table %}<tr><th>{{ r.year }}</th><td>{{ r.p10|gbp }}</td><td>{{ r.p50|gbp }}</td><td>{{ r.p90|gbp }}</td><td>{{ r.mortgage|gbp }}</td></tr>{% endfor %}</tbody>
-  </table></div></details>
+    <tbody>{% for r in locked.table %}<tr><th>{{ r.month }}</th><td>{{ r.p10|gbp }}</td><td>{{ r.p50|gbp }}</td><td>{{ r.p90|gbp }}</td><td>{{ r.mortgage|gbp }}</td></tr>{% endfor %}</tbody>
+  </table></div></details>{% endif %}
 </section>
 
-<section class="card">
-  <h2>The three rules from today</h2>
+<section class="card" id="compare">
+  <h2>{{ 'Changing to ' ~ STRATEGIES[show]|lower if needs else 'The three approaches from today' }}</h2>
+  {% if needs %}<p>What it would take:</p><ul>{% for n in needs %}<li>{{ n }}</li>{% endfor %}</ul>
+  <form method="post" action="/approach"><input type="hidden" name="strategy" value="{{ show }}"><p><button class="quiet">Switch to {{ STRATEGIES[show]|lower }}</button></p></form>{% endif %}
+  <p>New simulations from exactly where you are today. Use these for your odds: live paths can be a little way off your real pot.{% if not needs %} Pick another approach above to see its paths and what changing would take.{% endif %}</p>
   <div class="scroll"><table>
-    <thead><tr><th>Rule</th><th>Investments / savings this month</th><th>Pot lasts the term</th>{% if to_fix > 0 %}<th>Can clear the mortgage when the fix ends</th>{% endif %}<th>Middle pot at the end</th></tr></thead>
-    <tbody>{% for o in options %}<tr {{ 'class=chosen' if o.key == plan.strategy }}><th>{{ STRATEGIES[o.key] }}{{ ' (yours)' if o.key == plan.strategy }}</th>
+    <thead><tr><th>Approach</th><th>Investments / savings this month</th><th>Pot lasts the term</th>{% if to_fix > 0 %}<th>Can clear the mortgage when the fix ends</th>{% endif %}<th>Middle pot at the end</th></tr></thead>
+    <tbody>{% for o in options %}<tr {{ 'class=chosen' if o.key == show }}><th>{{ STRATEGIES[o.key] }}{{ ' (yours)' if o.key == plan.strategy }}</th>
       <td>{{ o.rec.from_investments|gbp }} / {{ o.rec.from_savings|gbp }}</td><td>{{ o.lasts|pct }}</td>
       {% if to_fix > 0 %}<td>{{ o.clear_at_fix|pct if o.clear_at_fix is not none else '' }}</td>{% endif %}<td>{{ o.median_end|gbp }}</td></tr>{% endfor %}</tbody>
   </table></div>
-  <p class="muted">Differences of a point or two between rules are simulation noise. "Lasts" means every remaining payment is met from the pot.</p>
+  <p class="muted">Differences of about a point are noise. "Lasts" means every remaining payment is met from the pot.</p>
 </section>
 
 <section class="card" id="lump">
