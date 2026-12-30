@@ -21,3 +21,9 @@ document.querySelectorAll('fieldset[data-account]').forEach(box => {
     fill(box, '/import/ajbell', body);
   });
 });
+document.querySelectorAll('form.work').forEach(form => form.addEventListener('submit', () => {
+  const button = form.querySelector('.save button');
+  button.textContent = 'Working it out…';
+  button.disabled = true;
+}));
+addEventListener('pageshow', ev => { if (ev.persisted) location.reload(); });

@@ -16,6 +16,6 @@
         {% if help %}<small>{{ help }}</small>{% endif %}</label>{% endfor %}
     </div></fieldset>{% endfor %}
     {% if held %}<label class="radio"><input type="checkbox" name="relock" value="1"><span><b>Lock a new projection from my latest check-in</b> This replaces the paths locked on {{ held.made }} for good.</span></label>{% endif %}
-    <p class="save"><button>{{ 'Save and check in' if first else 'Save settings' }}</button></p>
+    <p class="save"><button>{{ 'Save and start' if first else 'Save settings' }}</button></p>
   </form>
 </section>{% endblock %}

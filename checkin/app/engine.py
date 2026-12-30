@@ -259,7 +259,7 @@ def recommend(plan, state, strategy=None):
                 why = (f"Investments were up {signal:.1%} last month, so the rule draws mainly from them and keeps the cash buffer."
                        if state.inv_return is not None else
                        "With no earlier check-in to compare, investments are taken as flat, so the rule draws mainly from them. "
-                       "If they fell last month, edit the check-in and enter the return.")
+                       "If they fell last month, enter the return under Anything unusual in step 2.")
             elif buffer >= plan.bucket_months:
                 why = (f"Investments fell {-signal:.1%} last month and savings cover {'every' if usual == 0 else f'{buffer:.0f}'} payments, "
                        f"so the rule draws on savings and avoids selling low.")

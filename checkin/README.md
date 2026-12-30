@@ -34,10 +34,12 @@ Cash inside a broker counts as savings.
 
 `tests/test_engine.py` checks the engine against the simulator's own code, path for path.
 
-## Your income
+## Each month
 
-At each check-in, say how much of the payment comes from your income; the app splits the rest. Change it on the front
-page and the split is worked out again. Projections use this month's figure, then the typical month in Plan settings.
+Everything is on one page, in order: last month, this month's balances (and how much of the payment comes from your
+income), which paths are alive, and where to withdraw the rest from. Press "I've done this" to finish the month. The page
+stays on a month until you do, then moves to the next one. Projections use this month's income figure, then the typical
+month in Plan settings.
 
 ## Alive and dead paths
 
