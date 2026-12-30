@@ -26,7 +26,7 @@ def create(plan, state, now):
             pots = np.lib.format.open_memmap(folder / f"{s}.npy", "w+", np.float32, (len(pay), e.N_LOCKED))
             sim = e.simulate(plan, s, state.savings, state.investments, pay, bal,
                              first_month=e.month_diff(plan.start, state.month), signal0=state.inv_return or 0.0,
-                             skip_first_contrib=True, n=e.N_LOCKED, out=pots)
+                             skip_first_contrib=True, income0=state.income, n=e.N_LOCKED, out=pots)
             pots.flush()
             np.save(folder / f"{s}-failed.npy", sim.failed)
     except BaseException:
@@ -35,7 +35,7 @@ def create(plan, state, now):
     np.save(folder / "mortgage.npy", bal)
     old = store.load_lock()
     store.save_lock({"id": lock_id, "month": state.month, "made": now.strftime("%-d %B %Y"), "n": e.N_LOCKED,
-                     "pot": state.pot, "plan": asdict(plan)})
+                     "pot": state.pot, "income0": state.income, "plan": asdict(plan)})
     if old:
         shutil.rmtree(_dir(old["id"]), ignore_errors=True)
 

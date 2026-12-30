@@ -30,3 +30,5 @@ button:hover{background:var(--deep)}.quiet{background:#fff;color:var(--accent)}.
 .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.tabs a{padding:8px 14px;border:1px solid var(--line);border-radius:6px;text-decoration:none}
 .tabs a[aria-current]{background:var(--accent);border-color:var(--accent);color:#fff}.tabs.small a{padding:5px 12px;font-size:.9rem}
 ul{margin:0 0 14px;padding-left:20px}li{margin-bottom:6px;max-width:68ch}details{margin-top:12px}
+.income{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 16px}.income label{color:#dbe5f3}
+.action .income input:not([type=hidden]){width:130px;margin:0}.income button{background:#fff;color:var(--deep);border-color:#fff}.income button:hover{background:#dbe5f3}

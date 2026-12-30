@@ -116,3 +116,27 @@ def test_paid_off_mortgage_and_term_end():
     assert e.outlook(PLAN, s, n=50).failed.sum() == 0
     with pytest.raises(ValueError):
         e.recommend(PLAN, e.State("2051-04", 1, 1, 1))
+
+
+def test_this_months_income_only_changes_this_month():
+    p = replace(PLAN, income_toward_payment=400)
+    r = e.recommend(p, st(inv_return=-0.02, income=1000), "bucket")
+    assert r["due"] == pytest.approx(r["gross_payment"] - 1000)
+    assert r["usual_draw"] == pytest.approx(r["gross_payment"] - 400)
+    assert r["from_savings"] == pytest.approx(0.95 * r["due"])
+    pay = e.net_of_income(p, np.array([2000.0, 2000, 300]), 1000)
+    assert pay.tolist() == [1000, 1600, 0]
+    assert e.recommend(PLAN, st(income=99999))["due"] == 0
+
+
+def test_cash_floor_uses_a_usual_month():
+    """Paying nearly everything from income once must not make a thin buffer look healthy."""
+    r = e.recommend(PLAN, st(sav=5000, inv_return=-0.02, income=2000), "bucket")
+    assert r["from_investments"] == pytest.approx(0.95 * r["due"])
+
+
+def test_extra_income_does_not_change_which_paths_live():
+    pots, bal = np.array([[100.0, 120]]), np.array([50.0])
+    plain, _ = e.track_paths(PLAN, "2026-04", pots, bal, [e.State("2026-05", 100, 0, 50)])
+    richer, _ = e.track_paths(PLAN, "2026-04", pots, bal, [e.State("2026-05", 120, 0, 50)], [20.0])
+    assert plain.tolist() == richer.tolist() == [True, False]

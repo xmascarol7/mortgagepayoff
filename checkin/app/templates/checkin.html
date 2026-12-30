@@ -18,6 +18,7 @@
     </fieldset>{% endfor %}
     <fieldset><legend>Mortgage</legend><div class="fields">
       <label>Balance, £<input name="mortgage" inputmode="decimal" required value="{{ '%.2f'|format(mortgage) }}"><small>{{ 'Saved value' if old else 'Estimated. Correct it from your lender if it differs.' }}</small></label>
+      <label>From your income this month, £<input name="income" inputmode="decimal" value="{{ '%.2f'|format(income) }}"><small>The app splits the rest of the payment. You can change this afterwards</small></label>
       <label>This month's payment, £<input name="payment" inputmode="decimal" value="{{ '%.2f'|format(old.payment) if old and old.payment is not none else '' }}"><small>Blank uses the calculated payment</small></label>
     </div></fieldset>
     <fieldset><legend>Since the last check-in</legend><div class="fields">

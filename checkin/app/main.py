@@ -100,7 +100,25 @@ def totals(c):
 
 def state_of(c):
     sav, inv = totals(c)
-    return e.State(c["month"], sav, inv, c["mortgage"], c.get("payment"), c.get("inv_return"))
+    return e.State(c["month"], sav, inv, c["mortgage"], c.get("payment"), c.get("inv_return"), income_planned(c))
+
+
+def income_planned(c):
+    """Income put towards the payment. Check-ins from before this could be entered used the plan's amount."""
+    return c["income"] if c.get("income") is not None else c["rec"]["gross_payment"] - c["rec"]["due"]
+
+
+def extra_income(held, log):
+    """For each check-in, income paid in before it beyond what the locked paths assumed."""
+    usual = held["plan"].get("income_toward_payment", 0)
+    out, total = [], 0.0
+    for c in log:
+        out.append(round(total, 2))
+        first = held.get("income0") if c["month"] == held["month"] else None
+        gross = c["rec"]["gross_payment"]
+        paid = c["done"].get("income", income_planned(c))
+        total += min(paid, gross) - min(usual if first is None else first, gross)
+    return tuple(out)
 
 
 def carried_forward(c):
@@ -131,10 +149,10 @@ def forward(plan, state, strategy):
 
 
 @lru_cache(12)
-def locked_view(lock_id, lock_month, plan, strategy, states):
+def locked_view(lock_id, lock_month, plan, strategy, states, extra):
     """Everything the page says about the locked paths, for one rule and one set of check-ins."""
     pots, failed, bal = lock.paths(lock_id, strategy)
-    alive, history = e.track_paths(plan, lock_month, pots, bal, states)
+    alive, history = e.track_paths(plan, lock_month, pots, bal, states, extra)
     fix = e.month_diff(lock_month, plan.reset)
     clear = np.asarray(pots[fix - 1]) >= bal[fix - 1] if 1 <= fix <= len(bal) else None
     # Paths are in random order, so the first few of each kind are a fair sample. More lines than this
@@ -168,8 +186,8 @@ def locked_view(lock_id, lock_month, plan, strategy, states):
 
 
 @lru_cache(32)
-def locked_chart(lock_id, lock_month, start_mortgage, plan, strategy, states, months, narrow):
-    v = locked_view(lock_id, lock_month, plan, strategy, states)
+def locked_chart(lock_id, lock_month, start_mortgage, plan, strategy, states, extra, months, narrow):
+    v = locked_view(lock_id, lock_month, plan, strategy, states, extra)
     bal = np.r_[start_mortgage, lock.paths(lock_id, strategy)[2]]
     points = pd.DataFrame([(lock_month, states[0].pot)] + [(h["month"], h["actual"]) for h in v["history"]],
                           columns=["month", "pot"]).assign(month=lambda d: pd.to_datetime(d.month))
@@ -202,9 +220,10 @@ def dashboard(request: Request, lump: str = "", source: str = "savings", show: s
     if held is None:
         lock.create(plan, state, now())
         held = store.load_lock()
-    states = tuple(state_of(x) for x in log if x["month"] >= held["month"])
+    since = [x for x in log if x["month"] >= held["month"]]
+    states = tuple(state_of(x) for x in since)
     # Matching ignores the rule being followed, so the cache is shared between rules
-    args = (held["id"], held["month"], replace(plan, strategy="bucket"), show, states)
+    args = (held["id"], held["month"], replace(plan, strategy="bucket"), show, states, extra_income(held, since))
     locked = locked_view(*args)
     months = 10_000 if span == "full" else max(e.month_diff(held["month"], state.month) + 13, 37)
     options = [{"key": s, "rec": e.recommend(plan, state, s), **forward(plan, state, s)} for s in e.STRATEGIES]
@@ -223,7 +242,7 @@ def dashboard(request: Request, lump: str = "", source: str = "savings", show: s
     return templates.TemplateResponse(request, "dashboard.html", {
         "plan": plan, "c": c, "state": state, "rec": rec, "options": options, "what_if": what_if,
         "lump": lump, "source": source, "to_fix": to_fix, "stale": c["month"] < this_month(),
-        "held": held, "locked": locked, "show": show, "span": span, "last": locked["history"][-1] if locked["history"] else None,
+        "income": income_planned(c), "held": held, "lock_income": held["plan"].get("income_toward_payment", 0), "locked": locked, "show": show, "span": span, "last": locked["history"][-1] if locked["history"] else None,
         "chart": {n: locked_chart(held["id"], held["month"], states[0].mortgage, *args[2:], months, n) for n in (False, True)},
         "needs": e.switch_needs(plan, state, show) if show != plan.strategy else None,
         "log": [{**x, "sav": totals(x)[0], "inv": totals(x)[1]} for x in reversed(log)],
@@ -239,6 +258,7 @@ async def done(request: Request):
         raise ValueError("That check-in no longer exists.")
     c["done"] = {
         "recorded": True,
+        "income": number(f, "income", "From your income", default=income_planned(c)),
         "from_savings": number(f, "from_savings", "From savings"),
         "from_investments": number(f, "from_investments", "From investments"),
         "move_to_investments": number(f, "move_to_investments", "Moved to investments", lo=-1e9),
@@ -249,6 +269,30 @@ async def done(request: Request):
         raise ValueError("Those amounts are more than the savings or investments you had.")
     store.save_checkin(c.pop("month"), c)
     return RedirectResponse("/", 303)
+
+
+@app.post("/income")
+async def income(request: Request):
+    """Change this month's income contribution and work the rest out again, keeping the balances."""
+    f, plan, log = await request.form(), store.load_plan(), store.checkins()
+    if plan is None or not log:
+        return RedirectResponse("/", 303)
+    c = log[-1]
+    if f.get("month") != c["month"]:
+        raise ValueError("There is a newer check-in. Go back to the first page and try again.")
+    c["income"] = number(f, "income", "From your income", default=0.0)
+    follow(plan, c)
+    store.save_checkin(c.pop("month"), c)
+    return RedirectResponse("/", 303)
+
+
+def follow(plan, c):
+    """Set the recommendation, and assume it was followed unless something was recorded."""
+    c["rec"] = r = e.recommend(plan, state_of(c))
+    if not c.get("done", {}).get("recorded"):
+        c["done"] = {"recorded": False, "income": income_planned(c), "from_savings": r["from_savings"],
+                     "from_investments": r["from_investments"], "move_to_investments": r["move_to_investments"],
+                     "overpaid": 0, "overpaid_from": "savings"}
 
 
 @app.get("/checkin")
@@ -263,6 +307,7 @@ def checkin_form(request: Request, month: str = ""):
     return templates.TemplateResponse(request, "checkin.html", {
         "plan": plan, "month": month, "old": old, "prev": prev, "t212": providers.t212_configured(),
         "mortgage": old["mortgage"] if old else round(expected_mortgage(plan, prev, month), 2),
+        "income": income_planned(old) if old else plan.income_toward_payment,
         "added": old["added"] if old else (plan.contrib_amount if plan.contrib_target == "investments"
                                           and plan.contributes(e.month_diff(plan.start, month)) else 0),
     })
@@ -284,6 +329,7 @@ async def save_checkin(request: Request):
         "mortgage": number(f, "mortgage", "Mortgage balance"),
         "payment": number(f, "payment", "Payment", default=None),
         "added": number(f, "added", "New money added"),
+        "income": number(f, "income", "From your income", default=plan.income_toward_payment),
         "inv_return": None, "manual_return": False,
         "note": str(f.get("note", ""))[:500],
     }
@@ -297,10 +343,7 @@ async def save_checkin(request: Request):
         base = carried_forward(prev)[1]
         if base > 1:
             c["inv_return"] = (totals(c)[1] - c["added"]) / base - 1
-    r = e.recommend(plan, state_of(c))
-    c["rec"] = r
-    c["done"] = {"recorded": False, "from_savings": r["from_savings"], "from_investments": r["from_investments"],
-                 "move_to_investments": r["move_to_investments"], "overpaid": 0, "overpaid_from": "savings"}
+    follow(plan, c)
     store.save_checkin(c.pop("month"), c)
     await run_in_threadpool(refresh_lock)
     return RedirectResponse("/", 303)
@@ -327,9 +370,7 @@ async def approach(request: Request):
     log = store.checkins()
     if log and not log[-1]["done"]["recorded"]:
         c = log[-1]
-        r = e.recommend(plan, state_of(c))
-        c["rec"] = r
-        c["done"] |= {k: r[k] for k in ("from_savings", "from_investments", "move_to_investments")}
+        follow(plan, c)
         store.save_checkin(c.pop("month"), c)
     return RedirectResponse("/", 303)
 
@@ -368,7 +409,7 @@ PLAN_FORM = [
         ("current_rate", "Current rate", "%", "", 20),
         ("reset", "First month on the new rate", "month", "The month after your fix ends", None),
         ("reset_rate", "Rate after that", "%", "An estimate until you have an offer", 20),
-        ("income_toward_payment", "Paid from income each month", "£", "0 means the pot covers the whole payment, as in the simulator", 1e5)]),
+        ("income_toward_payment", "From your income in a typical month", "£", "Used for future months. You set the real amount at each check-in", 1e5)]),
     ("Top-ups", [
         ("contrib_amount", "Regular top-up", "£", "", 1e5),
         ("contrib_target", "Top-up goes to", ["investments", "savings"], "", None),
@@ -427,8 +468,16 @@ async def save_plan(request: Request):
         raise ValueError("The plan cannot start after your first check-in.")
     if first and e.month_diff(plan.start, first[-1]["month"]) >= plan.term_months:
         raise ValueError("That term ends before your latest check-in.")
+    old = store.load_plan()
     store.save_plan(plan)
     if first:
+        c = first[-1]
+        if not c["done"]["recorded"]:
+            # An untouched month follows the new typical income; an amount set for that month stays
+            if old and abs(income_planned(c) - old.income_toward_payment) < 0.01:
+                c["income"] = plan.income_toward_payment
+            follow(plan, c)
+            store.save_checkin(c.pop("month"), c)
         await run_in_threadpool(refresh_lock, bool(f.get("relock")))
     return RedirectResponse("/", 303)
 
@@ -439,7 +488,8 @@ def export():
     w = csv.writer(out)
     w.writerow(["month", *[f"{a}_{k}" for a in providers.ACCOUNTS for k in ("investments", "savings")],
                 "mortgage", "investment_return", "recommended_from_investments", "recommended_from_savings",
-                "actual_from_investments", "actual_from_savings", "moved_to_investments", "overpaid", "recorded", "note"])
+                "actual_from_investments", "actual_from_savings", "moved_to_investments", "overpaid", "recorded", "note",
+                "income_planned", "income_actual"])
     for c in store.checkins():
         d = c["done"]
         note = c["note"]
@@ -447,6 +497,7 @@ def export():
             note = "'" + note if note else ""
         w.writerow([c["month"], *[c["accounts"][a][k] for a in providers.ACCOUNTS for k in ("investments", "savings")],
                     c["mortgage"], c["inv_return"], c["rec"]["from_investments"], c["rec"]["from_savings"],
-                    d["from_investments"], d["from_savings"], d["move_to_investments"], d["overpaid"], d["recorded"], note])
+                    d["from_investments"], d["from_savings"], d["move_to_investments"], d["overpaid"], d["recorded"], note,
+                    income_planned(c), d.get("income", income_planned(c))])
     return Response(out.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": "attachment; filename=mortgage-checkins.csv"})

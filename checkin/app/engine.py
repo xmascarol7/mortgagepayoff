@@ -43,7 +43,7 @@ class Plan:
     contrib_amount: float = 100
     contrib_target: str = "investments"
     contrib_freq: str = "monthly"
-    income_toward_payment: float = 0
+    income_toward_payment: float = 0  # a typical month; each check-in can say otherwise
     tolerance: float = 0.05           # how far a locked path may be from the real pot
 
     @property
@@ -88,6 +88,14 @@ def build_schedule(balance, months, start, plan):
     return pay, bal_end
 
 
+def net_of_income(plan, pay, income0=None):
+    """What the pot has to find each month: income0 this month, the typical amount after that."""
+    net = np.maximum(pay - plan.income_toward_payment, 0)
+    if income0 is not None and len(pay):
+        net[0] = max(pay[0] - income0, 0)
+    return net
+
+
 def pv_obligations(pay, monthly_rate):
     pv, acc = np.zeros(len(pay)), 0.0
     for m in range(len(pay) - 1, -1, -1):
@@ -97,7 +105,9 @@ def pv_obligations(pay, monthly_rate):
 
 
 def inv_fraction(strategy, sav, inv, pay, signal, pv, plan):
-    """Share of this month's payment to take from investments (arrays or floats)."""
+    """Share of this month's draw to take from investments (arrays or floats).
+
+    pay is a usual month's draw, which sizes the cash floor."""
     pot = sav + inv
     if strategy == "funding_ratio":
         if pv < 0.01:
@@ -130,10 +140,11 @@ class Sim:
 
 
 def simulate(plan, strategy, sav0, inv0, pay, bal_end, *, first_month=0, signal0=0.0,
-             skip_first_contrib=False, n=N_SIMS, seed=SEED, normals=None, lookahead=False,
+             skip_first_contrib=False, income0=None, n=N_SIMS, seed=SEED, normals=None, lookahead=False,
              out=None):
     months = len(pay)
-    pay = np.maximum(pay - plan.income_toward_payment, 0)
+    usual = np.maximum(pay - plan.income_toward_payment, 0)
+    pay = net_of_income(plan, pay, income0)
     sav_r = plan.net_savings_rate / 12
     pv = pv_obligations(pay, sav_r)
     rng = np.random.default_rng(seed)
@@ -157,7 +168,7 @@ def simulate(plan, strategy, sav0, inv0, pay, bal_end, *, first_month=0, signal0
             sav = pot - inv
         # Drawn month by month so 100,000 paths fit in a NAS's memory
         r = np.exp(drift + vol * (rng.standard_normal(n) if normals is None else normals[m])) - 1
-        frac = inv_fraction(strategy, sav, inv, pay[m], r if lookahead else signal, pv[m], plan)
+        frac = inv_fraction(strategy, sav, inv, usual[m], r if lookahead else signal, pv[m], plan)
         from_sav, from_inv, gap = withdraw(sav, inv, pay[m], frac)
         failed |= gap >= 0.01
         sav = np.where(failed, 0, (sav - from_sav) * (1 + sav_r))
@@ -188,6 +199,7 @@ class State:
     mortgage: float
     payment: float | None = None      # actual direct debit, if it differs
     inv_return: float | None = None   # investment return since last check-in
+    income: float | None = None       # put towards this month's payment, if not the typical amount
 
     @property
     def pot(self):
@@ -210,8 +222,8 @@ def recommend(plan, state, strategy=None):
     """What the chosen rule says to do this month, in pounds."""
     strategy = strategy or plan.strategy
     gross, _ = forward_schedule(plan, state)
-    pay = np.maximum(gross - plan.income_toward_payment, 0)
-    due = float(pay[0])
+    pay = net_of_income(plan, gross, state.income)
+    due, usual = float(pay[0]), max(float(gross[0]) - plan.income_toward_payment, 0)
     pv = float(pv_obligations(pay, plan.net_savings_rate / 12)[0])
     sav, inv, pot = state.savings, state.investments, state.pot
     signal = state.inv_return or 0.0
@@ -229,7 +241,7 @@ def recommend(plan, state, strategy=None):
         why = (f"Investments are {inv / pot:.0%} of the pot against a target of {plan.mix_target:.0%}, so the "
                f"payment comes from whichever side is over its share." if pot else "The pot is empty.")
     else:
-        frac = float(inv_fraction(strategy, np.float64(sav), np.float64(inv), due, signal, pv, plan))
+        frac = float(inv_fraction(strategy, np.float64(sav), np.float64(inv), usual, signal, pv, plan))
         from_sav, from_inv, _ = (float(x) for x in withdraw(sav, inv, due, frac))
         if strategy == "funding_ratio":
             lo, hi = plan.funding_target - plan.funding_band, plan.funding_target + plan.funding_band
@@ -242,18 +254,20 @@ def recommend(plan, state, strategy=None):
                 why = (f"The pot is {ratio:.2f}x the present value of the remaining payments. "
                        f"That is {where} (band {lo:.2f} to {hi:.2f}).")
         else:
-            buffer = sav / due if due else float("inf")
+            buffer = sav / usual if usual else float("inf")
             if signal >= 0:
-                move = f"up {signal:.1%}" if state.inv_return is not None else "assumed flat (no earlier check-in)"
-                why = f"Investments were {move} last month, so the rule draws mainly from them and keeps the cash buffer."
+                why = (f"Investments were up {signal:.1%} last month, so the rule draws mainly from them and keeps the cash buffer."
+                       if state.inv_return is not None else
+                       "With no earlier check-in to compare, investments are taken as flat, so the rule draws mainly from them. "
+                       "If they fell last month, edit the check-in and enter the return.")
             elif buffer >= plan.bucket_months:
-                why = (f"Investments fell {-signal:.1%} last month and savings cover {buffer:.0f} payments, "
+                why = (f"Investments fell {-signal:.1%} last month and savings cover {'every' if usual == 0 else f'{buffer:.0f}'} payments, "
                        f"so the rule draws on savings and avoids selling low.")
             else:
                 why = (f"Investments fell {-signal:.1%} last month, but savings cover only {buffer:.0f} payments "
                        f"against a floor of {plan.bucket_months:.0f}, so the rule splits the payment in proportion.")
     return {
-        "strategy": strategy, "gross_payment": float(gross[0]), "due": due,
+        "strategy": strategy, "gross_payment": float(gross[0]), "due": due, "usual_draw": usual,
         "from_savings": from_sav, "from_investments": from_inv,
         "shortfall": max(due - from_sav - from_inv, 0.0),
         "move_to_investments": to_inv if abs(to_inv) >= 1 else 0.0,
@@ -266,7 +280,7 @@ def outlook(plan, state, strategy=None, n=N_SIMS):
     pay, bal = forward_schedule(plan, state)
     return simulate(plan, strategy or plan.strategy, state.savings, state.investments, pay, bal,
                     first_month=month_diff(plan.start, state.month),
-                    signal0=state.inv_return or 0.0, skip_first_contrib=True, n=n)
+                    signal0=state.inv_return or 0.0, skip_first_contrib=True, income0=state.income, n=n)
 
 
 def summarise(plan, state, sim):
@@ -289,22 +303,22 @@ def tolerance_at(plan, months):
     return plan.tolerance * min(np.sqrt(months), 3)
 
 
-def comparable_pot(state, locked_mortgage):
-    """The pot as it would be without any extra (or missed) mortgage payments since the lock, so that
-    paying a lump sum off the mortgage does not look like an investment loss."""
-    return state.pot + locked_mortgage - state.mortgage
+def comparable_pot(state, locked_mortgage, extra_income=0.0):
+    """The pot as it would be with the mortgage payments and income the lock assumed. Paying a lump sum
+    off the mortgage then does not look like a loss, nor a month paid from salary like a gain."""
+    return state.pot + locked_mortgage - state.mortgage - extra_income
 
 
-def track_paths(plan, lock_month, pots, bal_end, states):
+def track_paths(plan, lock_month, pots, bal_end, states, extra_income=None):
     """Compare every locked path with each check-in in turn. A path that is ever too far away is dead for good.
 
     pots[k] is the end of month k after the lock, which is what the check-in in month k + 1 sees."""
     alive, history = np.ones(pots.shape[1], bool), []
-    for s in states:
+    for s, extra in zip(states, extra_income or [0.0] * len(states), strict=True):
         k = month_diff(lock_month, s.month)
         if not 1 <= k <= len(pots):
             continue
-        actual, row = comparable_pot(s, bal_end[k - 1]), np.asarray(pots[k - 1])
+        actual, row = comparable_pot(s, bal_end[k - 1], extra), np.asarray(pots[k - 1])
         tol = tolerance_at(plan, k)
         alive &= np.abs(row - actual) <= tol * max(actual, 0)
         history.append({"month": s.month, "actual": float(actual), "tolerance": float(tol), "alive": int(alive.sum()),
@@ -328,7 +342,7 @@ def switch_needs(plan, state, to):
         if move > 0:
             out.append("Buying inside an ISA uses your yearly allowance. Anything over it goes in a taxable account.")
     elif to == "bucket":
-        floor = plan.bucket_months * new["due"]
+        floor = plan.bucket_months * new["usual_draw"]
         gap = floor - state.savings
         out.append(f"Keep {pounds(floor)} in savings ({plan.bucket_months:.0f} payments). "
                    + (f"You are {pounds(gap)} short, so sell that much first." if gap > 0
@@ -351,6 +365,6 @@ def lump_sum(plan, state, amount, source):
     held = state.savings if source == "savings" else state.investments
     amount = max(min(amount, held, state.mortgage), 0)
     return amount, State(
-        month=state.month, mortgage=state.mortgage - amount, inv_return=state.inv_return,
+        month=state.month, mortgage=state.mortgage - amount, inv_return=state.inv_return, income=state.income,
         savings=state.savings - (amount if source == "savings" else 0),
         investments=state.investments - (amount if source == "investments" else 0))

@@ -34,11 +34,16 @@ Cash inside a broker counts as savings.
 
 `tests/test_engine.py` checks the engine against the simulator's own code, path for path.
 
+## Your income
+
+At each check-in, say how much of the payment comes from your income; the app splits the rest. Change it on the front
+page and the split is worked out again. Projections use this month's figure, then the typical month in Plan settings.
+
 ## Alive and dead paths
 
 At each check-in, a path whose pot is too far from the real one is dead for good. The allowance starts at 5% and grows
 with the square root of time to 15%, because a fixed one kills nearly everything within two years. Extra mortgage
-payments are added back first, so paying a lump sum does not kill paths. Correcting your only check-in locks again;
+payments are added back first, and income beyond what the lock assumed is taken off, so neither kills paths. Correcting your only check-in locks again;
 after a second one, only the tick box in Plan settings does.
 
 ## Back up and update

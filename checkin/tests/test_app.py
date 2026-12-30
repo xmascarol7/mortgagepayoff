@@ -68,6 +68,47 @@ def test_compare_and_switch(web):
     assert c["done"]["from_investments"] == c["rec"]["from_investments"] and store.load_lock() == held
 
 
+def test_income_is_set_each_month(web):
+    web.post("/plan", data=plan_data())
+    web.post("/checkin", data=check("2026-04", 350000, 150000, income=1000))
+    held, c = store.load_lock(), store.checkins()[-1]
+    gross = c["rec"]["gross_payment"]
+    assert c["rec"]["from_investments"] + c["rec"]["from_savings"] == pytest.approx(gross - 1000)
+    page = web.post("/income", data={"month": "2026-04", "income": "1,500"})
+    assert "£1,500 of the" in page.text
+    c = store.checkins()[-1]
+    assert c["rec"]["due"] == pytest.approx(gross - 1500) and c["done"]["income"] == 1500
+    assert store.load_lock() == held  # same paths
+    # the lock assumed 1,000 this month, so 500 more was left in the pot
+    web.post("/checkin", data=check("2026-05", 350000, 150000))
+    assert main.extra_income(held, store.checkins()) == (0, 500)
+    web.post("/done", data={"month": "2026-05", "income": 700, "from_investments": 900, "from_savings": 500})
+    done = store.checkins()[-1]["done"]
+    web.post("/income", data={"month": "2026-05", "income": 100})
+    assert store.checkins()[-1]["done"] == done and done["income"] == 700
+    assert web.post("/income", data={"month": "2026-04", "income": 1}).status_code == 400
+    assert web.get("/export.csv").text.splitlines()[0].endswith("income_planned,income_actual")
+
+
+def test_new_typical_income_reaches_an_open_checkin(web):
+    web.post("/plan", data=plan_data())
+    web.post("/checkin", data=check("2026-04", 350000, 150000))
+    first = store.load_lock()
+    web.post("/plan", data=plan_data(income_toward_payment=1000))
+    c, held = store.checkins()[-1], store.load_lock()
+    assert c["income"] == 1000 and c["rec"]["due"] == pytest.approx(c["rec"]["gross_payment"] - 1000)
+    assert held["id"] != first["id"] and held["pot"] == 500000 and held["plan"]["income_toward_payment"] == 1000
+    web.post("/income", data={"month": "2026-04", "income": 1200})
+    web.post("/plan", data=plan_data(income_toward_payment=800))
+    assert store.checkins()[-1]["income"] == 1200
+
+
+def test_income_can_cover_everything(web):
+    web.post("/plan", data=plan_data(strategy="constant_mix"))
+    page = web.post("/checkin", data=check("2026-04", 450000, 50000, income=5000)).text
+    assert "Nothing to draw" in page and "move from investments to savings" in page and "unused" in page
+
+
 def test_bad_input_is_refused(web):
     web.post("/plan", data=plan_data())
     assert web.post("/checkin", data=check("2026-04", "lots", 1)).status_code == 400
