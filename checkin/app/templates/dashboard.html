@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% macro chart(c, label) %}<div class="chart" role="img" aria-label="{{ label }}"><div class="wide">{{ c[False] }}</div><div class="narrow">{{ c[True] }}</div></div>{% endmacro %}
+{% block main %}
+{% if stale %}<p class="notice">Your latest check-in is {{ c.month|nice }}. <a href="/checkin">Check in for this month</a></p>{% endif %}
+
+<section class="action">
+  <p class="when">{{ c.month|nice }}</p>
+  {% if rec.due < 0.01 %}<h1>Nothing to draw from the pot this month</h1>
+  {% else %}<h1>Draw {{ rec.due|gbp }} for the mortgage payment</h1>
+  <div class="split">
+    <div><span class="big">{{ rec.from_investments|gbp }}</span><span>from investments</span></div>
+    <div><span class="big">{{ rec.from_savings|gbp }}</span><span>from savings</span></div>
+    {% if rec.move_to_investments %}<div><span class="big">{{ rec.move_to_investments|abs|gbp }}</span>
+      <span>then move {{ 'from savings to investments' if rec.move_to_investments > 0 else 'from investments to savings' }}</span></div>{% endif %}
+  </div>{% endif %}
+  <p class="why">{{ rec.why }} Rule: {{ STRATEGIES[plan.strategy]|lower }}.</p>
+  {% if plan.income_toward_payment %}<p class="why">The full payment is {{ rec.gross_payment|gbp }}; {{ (rec.gross_payment - rec.due)|gbp }} comes from income.</p>{% endif %}
+  {% if rec.shortfall > 0.01 %}<p class="bad">The pot is {{ rec.shortfall|gbp }} short. That has to come from income.</p>{% endif %}
+</section>
+
+<section class="card">
+  <details class="record" {{ 'open' if not c.done.recorded }}>
+    <summary>{{ 'What you did this month (recorded)' if c.done.recorded else 'Record what you did' }}</summary>
+    <form method="post" action="/done" class="fields">
+      <input type="hidden" name="month" value="{{ c.month }}">
+      <label>From investments, £<input name="from_investments" inputmode="decimal" value="{{ '%.2f'|format(c.done.from_investments) }}"></label>
+      <label>From savings, £<input name="from_savings" inputmode="decimal" value="{{ '%.2f'|format(c.done.from_savings) }}"></label>
+      <label>Moved into investments, £<input name="move_to_investments" value="{{ '%.2f'|format(c.done.move_to_investments) }}"><small>Negative if you sold to savings</small></label>
+      <label>Extra paid off the mortgage, £<input name="overpaid" inputmode="decimal" value="{{ '%.2f'|format(c.done.overpaid) }}"></label>
+      <label>Extra came from<select name="overpaid_from"><option value="savings">Savings</option><option value="investments" {{ 'selected' if c.done.overpaid_from == 'investments' }}>Investments</option></select></label>
+      <div class="submit"><button>Save what I did</button></div>
+    </form>
+    <p class="muted">Next month's investment return is worked out from these numbers.</p>
+  </details>
+</section>
+
+<section class="card">
+  <h2>Where you are</h2>
+  <dl class="stats">
+    <div><dt>Pot</dt><dd>{{ state.pot|gbp }}</dd><dd class="sub">{{ state.investments|gbp }} invested, {{ state.savings|gbp }} savings</dd></div>
+    <div><dt>Mortgage</dt><dd>{{ state.mortgage|gbp }}</dd>
+      <dd class="sub">{% if state.pot >= state.mortgage %}You could clear it with {{ (state.pot - state.mortgage)|gbp }} left{% else %}Pot is {{ (state.mortgage - state.pot)|gbp }} short of clearing it{% endif %}</dd></div>
+    <div><dt>Investments since last check-in</dt><dd>{{ '%+.1f%%'|format(state.inv_return * 100) if state.inv_return is not none else 'Not known yet' }}</dd>
+      <dd class="sub">{{ 'Entered by hand' if c.manual_return else 'After money in and out' if state.inv_return is not none else 'Needs a second check-in' }}</dd></div>
+    <div><dt>Savings cover</dt><dd>{{ '%.0f'|format(state.savings / rec.due) ~ ' payments' if rec.due > 0.01 else 'No payments due' }}</dd></div>
+  </dl>
+</section>
+
+{% if chart_plan %}
+<section class="card">
+  <h2>{{ pos.label if pos else 'The original plan' }}</h2>
+  {% if pos %}<p>Your pot is ahead of {{ pos.percentile|pct }} of the paths in the original plan. The middle path had {{ pos.median|gbp }} by now.</p>
+  <p>{{ '{:,}'.format(pos.in_play) }} of {{ '{:,}'.format(pos.total) }} original paths were within 5% of where you are, so those are the ones still in play.
+  {% if pos.in_play_lasts is not none %}The pot lasts the whole term in {{ pos.in_play_lasts|pct }} of them, against {{ pos.all_lasts|pct }} of all paths at the start.{% endif %}</p>
+  {% else %}<p>This is month one, so you are at the start of every path.</p>{% endif %}
+  {{ chart(chart_plan, "Original plan paths with your actual pot") }}
+</section>{% endif %}
+
+<section class="card">
+  <h2>From here to the end of the term</h2>
+  <p>New simulations starting from today's balances, following the {{ STRATEGIES[plan.strategy]|lower }} rule.</p>
+  {{ chart(chart_next, "Projected pot from today against the mortgage balance") }}
+  <details><summary>Show the numbers</summary><div class="scroll"><table>
+    <thead><tr><th>End of</th><th>Poor (1 in 10)</th><th>Middle</th><th>Good (1 in 10)</th><th>Mortgage</th></tr></thead>
+    <tbody>{% for r in table %}<tr><th>{{ r.year }}</th><td>{{ r.p10|gbp }}</td><td>{{ r.p50|gbp }}</td><td>{{ r.p90|gbp }}</td><td>{{ r.mortgage|gbp }}</td></tr>{% endfor %}</tbody>
+  </table></div></details>
+</section>
+
+<section class="card">
+  <h2>The three rules from today</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Rule</th><th>Investments / savings this month</th><th>Pot lasts the term</th>{% if to_fix > 0 %}<th>Can clear the mortgage when the fix ends</th>{% endif %}<th>Middle pot at the end</th></tr></thead>
+    <tbody>{% for o in options %}<tr {{ 'class=chosen' if o.key == plan.strategy }}><th>{{ STRATEGIES[o.key] }}{{ ' (yours)' if o.key == plan.strategy }}</th>
+      <td>{{ o.rec.from_investments|gbp }} / {{ o.rec.from_savings|gbp }}</td><td>{{ o.lasts|pct }}</td>
+      {% if to_fix > 0 %}<td>{{ o.clear_at_fix|pct if o.clear_at_fix is not none else '' }}</td>{% endif %}<td>{{ o.median_end|gbp }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  <p class="muted">Differences of a point or two between rules are simulation noise. "Lasts" means every remaining payment is met from the pot.</p>
+</section>
+
+<section class="card" id="lump">
+  <h2>What if you paid a lump sum off?</h2>
+  {% set earns = plan.net_savings_rate %}{% set costs = plan.current_rate if to_fix > 0 else plan.reset_rate %}
+  <p>Savings earn {{ '%.2f'|format(earns * 100) }}% after tax and the mortgage costs {{ '%.2f'|format(costs * 100) }}%, so
+  {% if earns > costs %}savings are better left where they are for now.{% elif earns < costs %}spare savings are worth more paid off the mortgage.{% else %}there is nothing in it today.{% endif %}
+  {% if to_fix > 0 %}{{ plan.reset|nice }} brings a rate of about {{ '%.2f'|format(plan.reset_rate * 100) }}%{% if plan.reset_rate > earns and earns >= costs %}, which reverses that{% endif %}.{% endif %}</p>
+  <form method="get" action="/#lump" class="fields">
+    <label>Lump sum, £<input name="lump" inputmode="decimal" value="{{ lump }}"></label>
+    <label>Taken from<select name="source"><option value="savings">Savings</option><option value="investments" {{ 'selected' if source == 'investments' }}>Investments</option></select></label>
+    <div class="submit"><button class="quiet">Compare</button></div>
+  </form>
+  {% if what_if %}<div class="scroll"><table>
+    <thead><tr><th></th><th>As you are</th><th>After paying {{ what_if.amount|gbp }}</th></tr></thead><tbody>
+    <tr><th>Pot lasts the term</th><td>{{ what_if.before.lasts|pct }}</td><td>{{ what_if.after.lasts|pct }}</td></tr>
+    <tr><th>Monthly payment at {{ '%.2f'|format(plan.reset_rate * 100) }}%</th><td>{{ what_if.pay_before|gbp }}</td><td>{{ what_if.pay_after|gbp }}</td></tr>
+    <tr><th>Middle pot at the end</th><td>{{ what_if.before.median_end|gbp }}</td><td>{{ what_if.after.median_end|gbp }}</td></tr>
+  </tbody></table></div><p class="muted">Check your lender's early repayment charge first. Many fixes allow 10% a year without one. No charge is included here.</p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>Past check-ins</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Month</th><th>Investments</th><th>Savings</th><th>Mortgage</th><th>Drawn: inv. / savings</th><th></th></tr></thead>
+    <tbody>{% for x in log %}<tr><th>{{ x.month|nice }}</th><td>{{ x.inv|gbp }}</td><td>{{ x.sav|gbp }}</td><td>{{ x.mortgage|gbp }}</td>
+      <td>{{ x.done.from_investments|gbp }} / {{ x.done.from_savings|gbp }}{{ '' if x.done.recorded else ' (assumed)' }}</td>
+      <td><a href="/checkin?month={{ x.month }}">Edit</a></td></tr>{% endfor %}</tbody>
+  </table></div>
+  <p><a href="/export.csv">Download as CSV</a></p>
+</section>
+<p class="muted foot">Projections ignore investment charges, capital gains tax and inflation. This follows the rules you chose; it is not financial advice.</p>
+{% endblock %}

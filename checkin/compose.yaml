@@ -1,0 +1,12 @@
+services:
+  checkin:
+    build: .
+    container_name: mortgage-checkin
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8484:8000"
+    volumes:
+      - checkin-data:/data
+volumes:
+  checkin-data:

@@ -1,0 +1,103 @@
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import engine as e, main, providers, store
+
+
+@pytest.fixture
+def web(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    monkeypatch.setattr(main, "this_month", lambda: "2026-05")
+    return TestClient(main.app)
+
+
+def plan_data(**k):
+    d = {n: getattr(e.Plan(), n) for _, g in main.PLAN_FORM for n, *_ in g}
+    return {**d, **{n: d[n] * 100 for n in main.PERCENT}, "strategy": "bucket", **k}
+
+
+def check(month, inv, sav, **k):
+    return {"month": month, "ajbell_investments": inv, "savings_savings": sav, "mortgage": 497500, "added": 0, **k}
+
+
+def test_full_cycle(web):
+    assert web.get("/").url.path == "/plan"
+    assert web.post("/plan", data=plan_data()).url.path == "/checkin"
+    assert store.load_plan() == e.Plan(strategy="bucket")
+    assert "Draw £" in web.post("/checkin", data=check("2026-04", "350,000", "£150,000")).text
+    web.post("/done", data={"month": "2026-04", "from_investments": 1000, "from_savings": 1108,
+                            "move_to_investments": 0, "overpaid": 5000, "overpaid_from": "investments"})
+    # 350,000 - 1,000 - 5,000 = 344,000; now 340,660 including 100 of new money is a 1% fall
+    web.post("/checkin", data=check("2026-05", 340660, 148892, added=100))
+    c = store.checkins()[-1]
+    assert c["inv_return"] == pytest.approx(-0.01)
+    assert c["rec"]["from_investments"] == pytest.approx(0.05 * c["rec"]["due"])
+    page = web.get("/?lump=20000&source=savings").text
+    assert "original paths" in page and "After paying £20,000" in page
+    assert web.get("/export.csv").text.count("\n") == 3
+
+
+def test_changing_the_plan_keeps_the_original(web):
+    web.post("/plan", data=plan_data())
+    web.post("/checkin", data=check("2026-04", 350000, 150000))
+    web.post("/plan", data=plan_data(inv_mean=4))
+    assert (store.load_plan().inv_mean, store.load_plan("baseline").inv_mean) == (0.04, 0.06)
+
+
+def test_bad_input_is_refused(web):
+    web.post("/plan", data=plan_data())
+    assert web.post("/checkin", data=check("2026-04", "lots", 1)).status_code == 400
+    assert web.post("/checkin", data=check("2026-04", "nan", 1)).status_code == 400
+    assert web.post("/checkin", data=check("2020-01", 1, 1)).status_code == 400
+    assert web.post("/plan", data=plan_data(), headers={"origin": "http://evil.example"}).status_code == 403
+
+
+def test_expected_mortgage_allows_for_overpayment(web):
+    web.post("/plan", data=plan_data())
+    web.post("/checkin", data=check("2026-04", 350000, 150000))
+    before = main.expected_mortgage(store.load_plan(), store.checkins()[-1], "2026-05")
+    web.post("/done", data={"month": "2026-04", "overpaid": 5000})
+    assert main.expected_mortgage(store.load_plan(), store.checkins()[-1], "2026-05") == pytest.approx(before - 5000)
+
+
+def test_password(web, monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "s3cret")
+    assert web.get("/plan").status_code == 401
+    assert web.get("/plan", auth=("x", "wrong")).status_code == 401
+    assert web.get("/plan", auth=("x", "s3cret")).status_code == 200
+    assert web.get("/healthz").status_code == 200
+
+
+SUMMARY = {"id": 1, "currency": "GBP", "totalValue": 1300.5, "investments": {"currentValue": 1000.5},
+           "cash": {"availableToTrade": 250, "inPies": 30, "reservedForOrders": 20}}
+
+
+def t212(monkeypatch, status=200, body=SUMMARY):
+    monkeypatch.setenv("TRADING212_ISA_KEY", "k")
+    monkeypatch.setenv("TRADING212_ISA_SECRET", "s")
+    seen = []
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(status, json=body)))
+    return client, seen
+
+
+def test_t212(monkeypatch):
+    client, seen = t212(monkeypatch)
+    assert providers.fetch_t212("t212_isa", client) == {"investments": 1000.5, "savings": 300}
+    assert (seen[0].method, seen[0].url.path) == ("GET", "/api/v0/equity/account/summary")
+    assert seen[0].headers["authorization"] == "Basic azpz"
+
+
+@pytest.mark.parametrize("status,body,words", [(401, {}, "rejected"), (403, {}, "permission"), (200, {"x": 1}, "recognise"),
+                                               (200, SUMMARY | {"currency": "USD"}, "USD")])
+def test_t212_errors(monkeypatch, status, body, words):
+    with pytest.raises(providers.ProviderError, match=words):
+        providers.fetch_t212("t212_isa", t212(monkeypatch, status, body)[0])
+
+
+def test_ajbell_csv():
+    raw = 'Portfolio\n\nInvestment,Quantity,Price,Value (£)\n"Fund A",10,1.00,"1,234.50"\nFund B,5,2,£100\nCash GBP,,,50.25\nTotal,,,"1,384.75"\n'
+    assert providers.parse_ajbell(raw.encode("cp1252")) == {"investments": 1334.5, "savings": 50.25, "rows": 3}
+    with pytest.raises(providers.ProviderError):
+        providers.parse_ajbell(b"Date,Trade\n1,2\n")

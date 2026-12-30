@@ -1,0 +1,33 @@
+{% extends "base.html" %}{% block title %}Check in{% endblock %}
+{% block main %}
+<section class="card">
+  <h1>Check in for {{ month|nice }}</h1>
+  <p>Use balances from before this month's mortgage payment.{% if old %} You are editing a saved check-in. Saving clears what you recorded doing that month.{% endif %}</p>
+  <form method="get" class="fields inline"><label>Month<input type="month" name="month" value="{{ month }}" min="{{ plan.start }}"></label><div class="submit"><button class="quiet">Change month</button></div></form>
+  <form method="post" action="/checkin">
+    <input type="hidden" name="month" value="{{ month }}">
+    {% for a, label in ACCOUNTS.items() %}
+    <fieldset data-account="{{ a }}"><legend>{{ label }}</legend>
+      <div class="fields">
+        <label>Invested, £<input name="{{ a }}_investments" inputmode="decimal" value="{{ '%.2f'|format(old.accounts[a].investments) if old else '' }}"></label>
+        <label>Cash, £<input name="{{ a }}_savings" inputmode="decimal" value="{{ '%.2f'|format(old.accounts[a].savings) if old else '' }}"></label>
+        {% if a in t212 %}<div class="submit"><button type="button" class="quiet pull">Pull balance</button></div>
+        {% elif a == 'ajbell' %}<label>Or read a portfolio CSV<input type="file" accept=".csv,text/csv" class="import"></label>{% endif %}
+      </div>
+      <p class="status muted" role="status">{% if a.startswith('t212') and a not in t212 %}Add an API key in .env to pull this one.{% elif a == 'ajbell' %}Put money market funds under Cash if you treat them as savings.{% elif prev %}Last time: {{ (prev.accounts[a].investments + prev.accounts[a].savings)|gbp }}{% endif %}</p>
+    </fieldset>{% endfor %}
+    <fieldset><legend>Mortgage</legend><div class="fields">
+      <label>Balance, £<input name="mortgage" inputmode="decimal" required value="{{ '%.2f'|format(mortgage) }}"><small>{{ 'Saved value' if old else 'Estimated. Correct it from your lender if it differs.' }}</small></label>
+      <label>This month's payment, £<input name="payment" inputmode="decimal" value="{{ '%.2f'|format(old.payment) if old and old.payment is not none else '' }}"><small>Blank uses the calculated payment</small></label>
+    </div></fieldset>
+    <fieldset><legend>Since the last check-in</legend><div class="fields">
+      <label>New money added to investments, £<input name="added" inputmode="decimal" value="{{ '%.2f'|format(added) }}"><small>So it isn't counted as growth</small></label>
+      <label>Investment return, %<input name="inv_return" value="{{ '%.2f'|format(old.inv_return * 100) if old and old.manual_return else '' }}"><small>{{ 'Blank works it out from last time' if prev else 'First check-in: enter last month\'s if you know it' }}</small></label>
+    </div></fieldset>
+    <label>Note<input name="note" maxlength="500" value="{{ old.note if old else '' }}"></label>
+    <p class="save"><button>Save and see what to do</button></p>
+  </form>
+  {% if old %}<form method="post" action="/delete"><input type="hidden" name="month" value="{{ month }}"><details><summary>Delete this check-in</summary><p>This removes {{ month|nice }} for good.</p><button class="danger">Delete {{ month|nice }}</button></details></form>{% endif %}
+</section>
+<script src="/static/checkin.js"></script>
+{% endblock %}
